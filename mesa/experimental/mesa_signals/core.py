@@ -17,6 +17,7 @@ clean separation of concerns.
 
 from __future__ import annotations
 
+import copy
 import functools
 import weakref
 from collections import defaultdict, namedtuple
@@ -64,7 +65,7 @@ def _record_read(instance: HasEmitters, name: str, value: Any) -> None:
         computed, reads = _EVALUATIONS[-1]
         if computed is not None:
             computed._record_access(instance, name, value)
-            reads.add(_hashable_signal(instance, name))
+            reads.add((instance, name))
 
 
 def _find_dependent_computation(
@@ -77,7 +78,7 @@ def _find_dependent_computation(
     """
     if _EVALUATIONS:
         computed, reads = _EVALUATIONS[-1]
-        if computed is not None and _hashable_signal(instance, name) in reads:
+        if computed is not None and (instance, name) in reads:
             return computed
     return None
 
@@ -135,6 +136,8 @@ class BaseObservable:
     def __set_name__(self, owner: HasEmitters, name: str):  # noqa: D105
         self.public_name = name
         self.private_name = f"_{name}"
+        # key under which subscribers to CHANGED are stored, built once
+        self._changed_key = (name, ObservableSignals.CHANGED)
 
     def __set__(self, instance: HasEmitters, value):  # noqa: D105
         raise NotImplementedError(
@@ -225,6 +228,26 @@ class Observable(BaseObservable):
             return getattr(instance, self.private_name)
         return getattr(instance, self.private_name, self.fallback_value)
 
+    def __get__(self, instance: HasEmitters, owner):  # noqa: D105
+        # Same as BaseObservable.__get__ with _get_value inlined, since reading
+        # an Observable is by far its most frequent use.
+        if instance is None:
+            return self
+
+        if self.fallback_value is _NO_FALLBACK:
+            value = getattr(instance, self.private_name)
+        else:
+            value = getattr(instance, self.private_name, self.fallback_value)
+
+        if _EVALUATIONS:
+            _record_read(
+                instance,
+                self.public_name,
+                None if isinstance(value, MutableSequence) else value,
+            )
+
+        return value
+
     def __set__(self, instance: HasEmitters, value):  # noqa D103
         if _EVALUATIONS and (
             computed := _find_dependent_computation(instance, self.public_name)
@@ -236,7 +259,8 @@ class Observable(BaseObservable):
 
         send_notify = False
         old_value = None
-        if instance._has_subscribers(self.public_name, ObservableSignals.CHANGED):
+        key = self._changed_key
+        if instance.subscribers.get(key) or instance._class_subscribers.get(key):
             fallback = (
                 None if self.fallback_value is _NO_FALLBACK else self.fallback_value
             )
@@ -246,12 +270,41 @@ class Observable(BaseObservable):
         setattr(instance, self.private_name, value)
 
         if send_notify:
-            instance.notify(
+            instance._notify_subscribers(
                 self.public_name,
                 ObservableSignals.CHANGED,
                 old=old_value,
                 new=value,
             )
+
+
+class _Parents(dict):
+    """The Observables a computation read, by the object they belong to.
+
+    Keyed by weak references, so a computation doesn't keep the objects it read
+    alive, but used like a mapping keyed by the objects themselves. A plain dict
+    is much faster to iterate than a WeakKeyDictionary. items() yields None for
+    an object that has been garbage collected.
+    """
+
+    __slots__ = ()
+
+    def __getitem__(self, parent):
+        return super().__getitem__(weakref.ref(parent))
+
+    def __contains__(self, parent):
+        return super().__contains__(weakref.ref(parent))
+
+    def items(self):
+        return ((ref(), attrs) for ref, attrs in super().items())
+
+    def __deepcopy__(self, memo):
+        # Same as WeakKeyDictionary: live entries are kept, dead ones dropped
+        new = _Parents()
+        for ref, attrs in super().items():
+            if ref() is not None:
+                dict.__setitem__(new, ref, copy.deepcopy(attrs, memo))
+        return new
 
 
 class ComputedState:
@@ -288,9 +341,7 @@ class ComputedState:
         self.func = func
         self.value = None
         self.is_dirty = True
-        self.parents: weakref.WeakKeyDictionary[HasEmitters, dict[str, Any]] = (
-            weakref.WeakKeyDictionary()
-        )
+        self.parents = _Parents()
         self.dependencies: list[tuple[str, SignalType]] = []
 
         if dependencies:
@@ -322,10 +373,12 @@ class ComputedState:
             current_value: the current value of the Observable
 
         """
-        try:
-            self.parents[parent][name] = current_value
-        except KeyError:
-            self.parents[parent] = {name: current_value}
+        key = weakref.ref(parent)
+        attrs = dict.get(self.parents, key)
+        if attrs is None:
+            dict.__setitem__(self.parents, key, {name: current_value})
+        else:
+            attrs[name] = current_value
 
     def evaluate(self) -> Any:
         """Recompute the value by calling self.func, tracking dependencies as it runs.
@@ -344,7 +397,7 @@ class ComputedState:
             The newly computed value.
         """
         old_parents = self.parents
-        self.parents = weakref.WeakKeyDictionary()
+        self.parents = _Parents()
 
         # This evaluation only checks writes against its own reads, so a rate
         # function reading the ContinuousState it drives, while an outer
@@ -362,16 +415,38 @@ class ComputedState:
                 _EVALUATIONS[-1][1].update(reads)
 
         # Diffing engine: subscribe/unsubscribe as dependencies come and go.
-        old_deps = {(p, attr) for p, attrs in old_parents.items() for attr in attrs}
-        new_deps = {(p, attr) for p, attrs in self.parents.items() for attr in attrs}
-
-        for p, attr in old_deps - new_deps:
-            p.unobserve(attr, ALL, self._set_dirty)
-        for p, attr in new_deps - old_deps:
-            p.observe(attr, ALL, self._set_dirty)
+        # Usually a computation reads the same Observables every time, so
+        # compare the keys first and skip building sets in that case.
+        if not _same_dependencies(old_parents, self.parents):
+            old_deps = {
+                (p, attr)
+                for p, attrs in old_parents.items()
+                if p is not None
+                for attr in attrs
+            }
+            new_deps = {
+                (p, attr)
+                for p, attrs in self.parents.items()
+                if p is not None
+                for attr in attrs
+            }
+            for p, attr in old_deps - new_deps:
+                p.unobserve(attr, ALL, self._set_dirty)
+            for p, attr in new_deps - old_deps:
+                p.observe(attr, ALL, self._set_dirty)
 
         self.is_dirty = False
         return self.value
+
+
+def _same_dependencies(old: _Parents, new: _Parents) -> bool:
+    """Return whether two computations read the same Observables of the same objects."""
+    if dict.keys(old) != dict.keys(new):
+        return False
+    return all(
+        dict.__getitem__(old, ref).keys() == attrs.keys()
+        for ref, attrs in dict.items(new)
+    )
 
 
 class ComputedProperty(property):
@@ -407,7 +482,8 @@ def computed_property(
 
         @functools.wraps(computation_func)
         def wrapper(self: HasEmitters):
-            if not hasattr(self, key):
+            state = getattr(self, key, None)
+            if state is None:
                 state = ComputedState(
                     self,
                     computation_func.__name__,
@@ -415,8 +491,6 @@ def computed_property(
                     dependencies=dependencies,
                 )
                 setattr(self, key, state)
-            else:
-                state = getattr(self, key)
 
             if state.is_dirty:
                 changed = False
@@ -466,7 +540,8 @@ class HasEmitters:
 
     Other code subscribes with ``observe`` (one instance) or ``observe_class``
     (all instances of the class). Handlers are called with a Message
-    describing the signal.
+    describing the signal. All handlers of a signal receive the same Message,
+    so a handler should not change it.
 
     Subscriptions hold their handlers by weak reference, so subscribing does
     not keep a handler alive. A bound method stays subscribed as long as its
@@ -560,15 +635,7 @@ class HasEmitters:
     def _has_subscribers(self, name: str, signal_type: str | SignalType) -> bool:
         """Check if there are any subscribers for a given observable and signal type."""
         key = (name, signal_type)
-
-        has_instance_subscribers = (
-            key in self.subscribers and len(self.subscribers[key]) > 0
-        )
-        has_class_subscribers = (
-            key in self._class_subscribers and len(self._class_subscribers[key]) > 0
-        )
-
-        return has_instance_subscribers or has_class_subscribers
+        return bool(self.subscribers.get(key) or self._class_subscribers.get(key))
 
     def observe(
         self,
@@ -727,19 +794,45 @@ class HasEmitters:
             self._batch_context.capture(signal)
             return
 
-        # because we are using a list of subscribers
-        # we should update this list to subscribers that are still alive
         if not self._has_subscribers(observable, signal_type):
             return
 
-        signal = Message(
-            name=observable,
-            owner=self,
-            signal_type=signal_type,
-            additional_kwargs=kwargs,
+        self._mesa_notify(
+            Message(
+                name=observable,
+                owner=self,
+                signal_type=signal_type,
+                additional_kwargs=kwargs,
+            )
         )
 
-        self._mesa_notify(signal)
+    def _notify_subscribers(self, observable: str, signal_type, **kwargs):
+        """Emit a signal for which the caller has already found subscribers.
+
+        Same as notify, without checking for subscribers a second time.
+        """
+        if self._suppress:
+            return
+
+        if self._batch_context is not None:
+            self._batch_context.capture(
+                Message(
+                    name=observable,
+                    owner=self,
+                    signal_type=signal_type,
+                    additional_kwargs=kwargs,
+                )
+            )
+            return
+
+        self._mesa_notify(
+            Message(
+                name=observable,
+                owner=self,
+                signal_type=signal_type,
+                additional_kwargs=kwargs,
+            )
+        )
 
     def _mesa_notify(self, signal: Message):
         """Send out the signal.

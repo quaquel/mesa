@@ -4,7 +4,8 @@ import copy
 import doctest
 import gc
 import pickle
-from unittest.mock import Mock, patch
+import weakref
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -581,12 +582,18 @@ def test_dead_parent_fallback():
     # Mark it dirty so it enters the re-evaluation check loop
     state.is_dirty = True
 
-    # Mock parents.items() to simulate a dead parent (None key).
-    # WeakKeyDictionary usually prevents this, so we must mock it to hit the defensive line.
-    with patch.object(state.parents, "items", return_value=[(None, {})]):
-        # Accessing the property calls the wrapper.
-        # It sees is_dirty=True -> iterates parents -> finds None -> sets changed=True
-        val = agent.prop
+    # Add a parent that has been garbage collected, which parents.items()
+    # reports as None, to hit the defensive line.
+    class Gone:
+        pass
+
+    gone = Gone()
+    dict.__setitem__(state.parents, weakref.ref(gone), {})
+    del gone
+
+    # Accessing the property calls the wrapper.
+    # It sees is_dirty=True -> iterates parents -> finds None -> sets changed=True
+    val = agent.prop
 
     # parents disappearing
     # Ensure it re-calculated

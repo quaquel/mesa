@@ -21,9 +21,15 @@ from typing import Any
 __all__ = ["ALL", "Message", "SignalType", "create_weakref"]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Message:
     """A message describing an emitted signal.
+
+    Every handler of a signal receives the same Message object, which is not
+    copied for each handler. Treat it as read-only: a handler that changes it
+    changes what the handlers after it see. It is deliberately not a frozen
+    dataclass, because a Message is created for every signal that is sent, and
+    creating a frozen dataclass takes about twice as long.
 
     Attributes:
         name: name of the Observable that emitted the signal
